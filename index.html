@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Nos photos</title>
+<meta name="theme-color" content="#16161a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="hdr">
+  <a class="brand" href="#/">Nos photos</a>
+  <div class="search"><input id="q" type="search" placeholder="Rechercher un événement…" autocomplete="off"></div>
+  <nav class="hnav">
+    <a href="#/jour" title="Ce jour-là">Ce jour-là</a>
+    <a href="#/carte" title="Carte">Carte</a>
+    <a href="#/reglages" title="Réglages" aria-label="Réglages">⚙</a>
+  </nav>
+</header>
+<div id="filters"></div>
+<div id="years"></div>
+<main id="main"><p class="center mut">Chargement…</p></main>
+<div id="viewer" hidden>
+  <div class="vtop"><span id="vinfo"></span><span class="sp"></span>
+    <a id="vorig" target="_blank" rel="noopener">Original</a><button id="vclose" aria-label="Fermer">✕</button></div>
+  <button class="vnav prev" id="vprev" aria-label="Précédente">‹</button>
+  <div id="vstage"></div>
+  <button class="vnav next" id="vnext" aria-label="Suivante">›</button>
+</div>
+<div id="toast" hidden></div>
+<script src="config.js"></script>
+<script src="vendor/msal-browser.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
