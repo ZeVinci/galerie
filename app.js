@@ -8,6 +8,18 @@ const TAGS = ["Voyage", "Famille", "Amis", "Enfants", "Sport", "Travail"];
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+let ETAPE = "démarrage", T0 = Date.now();
+function etape(t) {
+  ETAPE = t; console.log("[galerie]", ((Date.now() - T0) / 1000).toFixed(1) + " s", t);
+  const m = document.getElementById("main"); if (!window.__galeriePrete && m) m.innerHTML = `<p class="center mut">${t}…<br><small>${((Date.now() - T0) / 1000).toFixed(0)} s</small></p>`;
+}
+function afficherErreur(msg) {
+  const m = document.getElementById("main"); if (window.__galeriePrete || !m) return;
+  m.innerHTML = `<div class="login"><h1>Oups</h1><p style="white-space:pre-wrap;text-align:left;font-size:14px">Étape : ${String(ETAPE).replace(/</g, "&lt;")}\n${String(msg).replace(/</g, "&lt;")}</p><p><button class="btn" onclick="location.reload()">Réessayer</button></p></div>`;
+}
+addEventListener("error", e => afficherErreur(e.message + (e.filename ? " (" + e.filename.split("/").pop() + ":" + e.lineno + ")" : "")));
+addEventListener("unhandledrejection", e => afficherErreur(e.reason && e.reason.message || e.reason));
+setInterval(() => { if (!window.__galeriePrete && /…/.test(document.getElementById("main").textContent)) etape(ETAPE); }, 1000);
 function toast(t, ms = 2600) { const e = $("#toast"); e.textContent = t; e.hidden = false; clearTimeout(e._t); e._t = setTimeout(() => e.hidden = true, ms); }
 
 /* ---------------- Authentification ---------------- */
@@ -24,7 +36,10 @@ const Auth = window.GALERIE_AUTH || (() => {
     async deconnexion() { await ready; return pca.logoutRedirect({ postLogoutRedirectUri: redirectUri }); },
     async jeton() {
       await ready; const account = await this.compte();
-      try { return (await pca.acquireTokenSilent({ scopes: CFG.scopes, account })).accessToken; }
+      try {
+        return (await Promise.race([pca.acquireTokenSilent({ scopes: CFG.scopes, account }),
+          sleep(20000).then(() => { throw new Error("délai dépassé pour obtenir le jeton Microsoft"); })])).accessToken;
+      }
       catch (e) { await pca.acquireTokenRedirect({ scopes: CFG.scopes, account }); throw e; }
     },
   };
@@ -72,6 +87,7 @@ async function lot(reqs) {
 const Vign = (() => {
   const cache = new Map(), attente = [], enCours = new Map(); let actifs = 0, prog = false;
   const TAILLES = { carte: "c600x450_crop", grille: "c400x400_crop", plein: "c1920x1920" };
+  if (localStorage.getItem("galerie.taillesStd") === "1") { TAILLES.carte = TAILLES.grille = "large"; TAILLES.plein = "large"; }
   function demander(rel, taille) {
     const k = taille + "|" + rel;
     if (cache.has(k)) return Promise.resolve(cache.get(k));
@@ -98,7 +114,8 @@ const Vign = (() => {
       else if (TAILLES[x.taille] !== "large") repli.push(x);
       else fini(x, null);
     });
-    if (repli.length) {   // taille personnalisée refusée : on prend « large »
+    if (repli.length) {   // taille personnalisée refusée : on prend « large », et on s'en souvient
+      if (repli.length === paquet.length && paquet.length >= 5) { localStorage.setItem("galerie.taillesStd", "1"); TAILLES.carte = TAILLES.grille = TAILLES.plein = "large"; }
       const r2 = await lot(repli.map((x, i) => ({ id: String(i), url: `/me/drive/items/${BASE_ID}:/${encChemin(x.rel)}:/thumbnails/0/large` }))).catch(() => new Map());
       repli.forEach((x, i) => { const r = r2.get(String(i)); fini(x, r && r.status === 200 ? r.body.url : null); });
     }
@@ -126,6 +143,7 @@ function img(el, rel, taille) { if (!rel) return el; el.dataset.rel = rel; el.da
 let D = null, EV = [], PARID = new Map();
 
 async function chargerGalerie(forcer) {
+  etape("Recherche de galerie.json");
   const SEL = "?$select=id,eTag,size";
   let r = await graph(`/me/drive/root:/${encChemin(CFG.cheminGalerie)}` + SEL);
   if (!r.ok && CFG.galerieSpecial) {
@@ -137,15 +155,24 @@ async function chargerGalerie(forcer) {
   const c = await caches.open("galerie-donnees");
   const cle = new Request("./__galerie.json");
   const enCache = await c.match(cle);
-  if (enCache && !forcer && enCache.headers.get("x-etag") === meta.eTag) return enCache.json();
+  if (enCache && !forcer && enCache.headers.get("x-etag") === meta.eTag) { etape("Lecture de la galerie en cache"); return enCache.json(); }
+  etape("Obtention du lien de téléchargement");
   let url = meta["@microsoft.graph.downloadUrl"];
   if (!url) {   // OneDrive personnel : le lien n'est pas renvoyé avec $select, on relit l'élément complet
     const full = await graph(`/me/drive/items/${meta.id}`);
     if (full.ok) url = (await full.json())["@microsoft.graph.downloadUrl"];
   }
+  etape("Téléchargement de galerie.json");
   const r2 = url ? await fetch(url) : await graph(`/me/drive/items/${meta.id}/content`);
   if (!r2.ok) throw new Error("Téléchargement de galerie.json impossible (" + r2.status + ")");
-  const txt = await r2.text();
+  let txt;
+  if (r2.body && r2.body.getReader) {
+    const rd = r2.body.getReader(), parts = []; let n = 0; const tot = meta.size || 0;
+    for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length;
+      etape(`Téléchargement de galerie.json : ${(n / 1048576).toFixed(1)}${tot ? " / " + (tot / 1048576).toFixed(1) : ""} Mo`); }
+    txt = new TextDecoder().decode(await new Blob(parts).arrayBuffer());
+  } else txt = await r2.text();
+  etape("Mise en cache");
   await c.put(cle, new Response(txt, { headers: { "Content-Type": "application/json", "x-etag": meta.eTag } }));
   return JSON.parse(txt);
 }
@@ -450,11 +477,18 @@ function ecranConnexion() {
   $("#cx").onclick = () => Auth.connexion();
 }
 async function demarrer(forcer) {
+  window.__galeriePrete = false; T0 = Date.now();
+  etape("Connexion à Microsoft");
   const a = await Auth.compte();
   if (!a) return ecranConnexion();
   try {
+    etape("Recherche du dossier des photos");
     BASE_ID = await trouverDossierPhotos();
-    preparer(await chargerGalerie(forcer));
+    const g = await chargerGalerie(forcer);
+    etape("Préparation de " + g.evenements.length + " événements");
+    await sleep(0);
+    preparer(g);
+    window.__galeriePrete = true;
     filtres(); route();
   } catch (e) {
     console.error(e);
