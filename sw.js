@@ -1,5 +1,5 @@
 // Met en cache l'application elle-même (pas les photos, qui restent dans OneDrive).
-const V = "galerie-app-v1";
+const V = "galerie-app-v2";
 const FICHIERS = ["./", "index.html", "app.css", "app.js", "config.js", "manifest.webmanifest", "vendor/msal-browser.min.js",
   "icons/icon-192.png", "icons/icon-512.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(V).then(c => c.addAll(FICHIERS))); self.skipWaiting(); });

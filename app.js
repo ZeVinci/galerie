@@ -22,6 +22,17 @@ addEventListener("unhandledrejection", e => afficherErreur(e.reason && e.reason.
 setInterval(() => { if (!window.__galeriePrete && /…/.test(document.getElementById("main").textContent)) etape(ETAPE); }, 1000);
 function toast(t, ms = 2600) { const e = $("#toast"); e.textContent = t; e.hidden = false; clearTimeout(e._t); e._t = setTimeout(() => e.hidden = true, ms); }
 
+/* ---------------- Invitation (lien envoyé par le propriétaire) ---------------- */
+(() => {
+  const m = location.hash.match(/^#\/invitation\/([A-Za-z0-9_-]+)/);
+  if (!m) return;
+  try {
+    const inv = JSON.parse(decodeURIComponent(escape(atob(m[1].replace(/-/g, "+").replace(/_/g, "/")))));
+    if (inv.d && inv.g && inv.i) { localStorage.setItem("galerie.invitation", JSON.stringify(inv)); localStorage.removeItem("galerie.source"); }
+  } catch (e) { console.warn("invitation illisible", e); }
+  history.replaceState(null, "", location.pathname + "#/");
+})();
+
 /* ---------------- Authentification ---------------- */
 const Auth = window.GALERIE_AUTH || (() => {
   const redirectUri = new URL("./", location.href).href.split("#")[0];
@@ -34,20 +45,20 @@ const Auth = window.GALERIE_AUTH || (() => {
     async compte() { await ready; const a = pca.getActiveAccount() || pca.getAllAccounts()[0]; if (a) pca.setActiveAccount(a); return a || null; },
     async connexion() { await ready; return pca.loginRedirect({ scopes: CFG.scopes, prompt: "select_account" }); },
     async deconnexion() { await ready; return pca.logoutRedirect({ postLogoutRedirectUri: redirectUri }); },
-    async jeton() {
+    async jeton(scopes = CFG.scopes) {
       await ready; const account = await this.compte();
       try {
-        return (await Promise.race([pca.acquireTokenSilent({ scopes: CFG.scopes, account }),
+        return (await Promise.race([pca.acquireTokenSilent({ scopes, account }),
           sleep(20000).then(() => { throw new Error("délai dépassé pour obtenir le jeton Microsoft"); })])).accessToken;
       }
-      catch (e) { await pca.acquireTokenRedirect({ scopes: CFG.scopes, account }); throw e; }
+      catch (e) { await pca.acquireTokenRedirect({ scopes, account }); throw e; }
     },
   };
 })();
 
 /* ---------------- Microsoft Graph ---------------- */
 async function graph(path, opts = {}, essai = 0) {
-  const t = await Auth.jeton();
+  const t = await Auth.jeton(opts.scopes);
   const r = await fetch(path.startsWith("http") ? path : GRAPH + path, { ...opts, headers: { Authorization: "Bearer " + t, ...(opts.headers || {}) } });
   if ((r.status === 429 || r.status === 503 || r.status === 504) && essai < 4) {
     await sleep((+r.headers.get("Retry-After") || 2 ** essai) * 1000); return graph(path, opts, essai + 1);
@@ -55,16 +66,28 @@ async function graph(path, opts = {}, essai = 0) {
   return r;
 }
 const encChemin = p => p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
-let BASE_ID = null;     // id OneDrive du dossier des photos
+let S = null;     // source de la galerie : { d: drive, g: dossier de galerie.json, i: dossier des photos, proprio, de }
 
-async function trouverDossierPhotos() {
-  const cache = localStorage.getItem("galerie.baseId");
-  if (cache) return cache;
-  let r = await graph(`/me/drive/root:/${encChemin(CFG.dossierPhotos)}?$select=id,name`);
-  if (!r.ok && CFG.photosSpecial) r = await graph(`/me/drive/special/${CFG.photosSpecial}?$select=id,name`);
-  if (!r.ok) throw new Error("Dossier des photos introuvable dans OneDrive (" + CFG.dossierPhotos + ")");
-  const j = await r.json(); localStorage.setItem("galerie.baseId", j.id); return j.id;
+async function idDossier(chemin, special) {
+  let r = await graph(`/me/drive/root:/${encChemin(chemin)}?$select=id,name,parentReference`);
+  if (!r.ok && special) r = await graph(`/me/drive/special/${special.dossier}` + (special.reste ? `:/${encChemin(special.reste)}` : "") + `?$select=id,name,parentReference`);
+  return r.ok ? r.json() : null;
 }
+async function trouverSource() {
+  const inv = localStorage.getItem("galerie.invitation");
+  if (inv) { const j = JSON.parse(inv); return { d: j.d, g: j.g, i: j.i, de: j.de || "", proprio: false }; }
+  const c = localStorage.getItem("galerie.source");
+  if (c) return JSON.parse(c);
+  const drive = await (await graph("/me/drive?$select=id")).json();
+  const ph = await idDossier(CFG.dossierPhotos, CFG.photosSpecial && { dossier: CFG.photosSpecial });
+  if (!ph) throw new Error("Dossier des photos introuvable dans OneDrive (" + CFG.dossierPhotos + ")");
+  const dossierGal = CFG.cheminGalerie.split("/").slice(0, -1).join("/");
+  const ga = await idDossier(dossierGal, CFG.galerieSpecial && { dossier: CFG.galerieSpecial.dossier, reste: CFG.galerieSpecial.reste.split("/").slice(0, -1).join("/") });
+  if (!ga) throw new Error("Dossier de la galerie introuvable dans OneDrive (" + dossierGal + ")\n\n" + await diagnostic());
+  const src = { d: drive.id, g: ga.id, i: ph.id, docs: ga.parentReference && ga.parentReference.id, proprio: true };
+  localStorage.setItem("galerie.source", JSON.stringify(src)); return src;
+}
+const surPhoto = rel => `/drives/${S.d}/items/${S.i}:/${encChemin(rel)}:`;
 
 /* Lot de requêtes Graph ($batch, 20 par lot), avec reprise des 429. */
 async function lot(reqs) {
@@ -104,7 +127,7 @@ const Vign = (() => {
     }
   }
   async function traiter(paquet) {
-    const reqs = paquet.map((x, i) => ({ id: String(i), url: `/me/drive/items/${BASE_ID}:/${encChemin(x.rel)}:/thumbnails/0/${TAILLES[x.taille]}` }));
+    const reqs = paquet.map((x, i) => ({ id: String(i), url: `${surPhoto(x.rel)}/thumbnails/0/${TAILLES[x.taille]}` }));
     let res;
     try { res = await lot(reqs); } catch (e) { console.warn(e); res = new Map(); }
     const repli = [];
@@ -116,7 +139,7 @@ const Vign = (() => {
     });
     if (repli.length) {   // taille personnalisée refusée : on prend « large », et on s'en souvient
       if (repli.length === paquet.length && paquet.length >= 5) { localStorage.setItem("galerie.taillesStd", "1"); TAILLES.carte = TAILLES.grille = TAILLES.plein = "large"; }
-      const r2 = await lot(repli.map((x, i) => ({ id: String(i), url: `/me/drive/items/${BASE_ID}:/${encChemin(x.rel)}:/thumbnails/0/large` }))).catch(() => new Map());
+      const r2 = await lot(repli.map((x, i) => ({ id: String(i), url: `${surPhoto(x.rel)}/thumbnails/0/large` }))).catch(() => new Map());
       repli.forEach((x, i) => { const r = r2.get(String(i)); fini(x, r && r.status === 200 ? r.body.url : null); });
     }
   }
@@ -125,7 +148,7 @@ const Vign = (() => {
 })();
 
 async function lienOriginal(rel) {
-  const r = await graph(`/me/drive/items/${BASE_ID}:/${encChemin(rel)}`);
+  const r = await graph(surPhoto(rel).slice(0, -1));
   if (!r.ok) return null; const j = await r.json();
   return { telechargement: j["@microsoft.graph.downloadUrl"], web: j.webUrl };
 }
@@ -145,12 +168,14 @@ let D = null, EV = [], PARID = new Map();
 async function chargerGalerie(forcer) {
   etape("Recherche de galerie.json");
   const SEL = "?$select=id,eTag,size";
-  let r = await graph(`/me/drive/root:/${encChemin(CFG.cheminGalerie)}` + SEL);
-  if (!r.ok && CFG.galerieSpecial) {
-    const s = await graph(`/me/drive/special/${CFG.galerieSpecial.dossier}?$select=id,name`);
-    if (s.ok) r = await graph(`/me/drive/items/${(await s.json()).id}:/${encChemin(CFG.galerieSpecial.reste)}` + SEL);
+  const nom = CFG.cheminGalerie.split("/").pop();
+  const r = await graph(`/drives/${S.d}/items/${S.g}:/${encChemin(nom)}` + SEL);
+  if (!r.ok) {
+    if (!S.proprio) throw new Error(`La galerie partagée${S.de ? " par " + S.de : ""} n'est pas accessible avec ce compte (erreur ${r.status}).\n\n` +
+      "Vérifie que tu es connecté(e) avec le compte Microsoft qui a reçu l'invitation OneDrive. Si besoin, ouvre d'abord le lien de l'e-mail de partage OneDrive avec ce même compte, puis reviens ici.");
+    localStorage.removeItem("galerie.source");
+    throw new Error("galerie.json introuvable dans OneDrive (" + CFG.cheminGalerie + ")\n\n" + await diagnostic());
   }
-  if (!r.ok) throw new Error("galerie.json introuvable dans OneDrive (" + CFG.cheminGalerie + ")\n\n" + await diagnostic());
   const meta = await r.json();
   const c = await caches.open("galerie-donnees");
   const cle = new Request("./__galerie.json");
@@ -159,11 +184,11 @@ async function chargerGalerie(forcer) {
   etape("Obtention du lien de téléchargement");
   let url = meta["@microsoft.graph.downloadUrl"];
   if (!url) {   // OneDrive personnel : le lien n'est pas renvoyé avec $select, on relit l'élément complet
-    const full = await graph(`/me/drive/items/${meta.id}`);
+    const full = await graph(`/drives/${S.d}/items/${meta.id}`);
     if (full.ok) url = (await full.json())["@microsoft.graph.downloadUrl"];
   }
   etape("Téléchargement de galerie.json");
-  const r2 = url ? await fetch(url) : await graph(`/me/drive/items/${meta.id}/content`);
+  const r2 = url ? await fetch(url) : await graph(`/drives/${S.d}/items/${meta.id}/content`);
   if (!r2.ok) throw new Error("Téléchargement de galerie.json impossible (" + r2.status + ")");
   let txt;
   if (r2.body && r2.body.getReader) {
@@ -397,13 +422,108 @@ async function vueReglages() {
   const nE = EV.filter(e => e.type === "evenement").length, nM = EV.reduce((s, e) => s + e.m.length, 0);
   main.innerHTML = `<div class="set"><div class="ehead"><button class="back">← Retour</button><h1>Réglages</h1></div><dl>
     <dt>Compte</dt><dd>${esc(a ? a.username : "—")}</dd>
-    <dt>Galerie</dt><dd>${nE} événements · ${nM} photos et vidéos<br><span class="mut">générée le ${esc((D.genere || "").replace("T", " à "))}</span></dd>
-    <dt>Fichier</dt><dd>OneDrive / ${esc(CFG.cheminGalerie)}</dd>
-    <dt>Photos</dt><dd>OneDrive / ${esc(CFG.dossierPhotos)}</dd></dl>
-    <p style="display:flex;gap:10px;flex-wrap:wrap;margin-top:22px"><button class="btn" id="recharger">Recharger la galerie</button><button class="btn sec" id="deco">Se déconnecter</button></p></div>`;
+    <dt>Galerie</dt><dd>${S.proprio ? "La tienne" : "Partagée avec toi" + (S.de ? " par " + esc(S.de) : "")}<br>${nE} événements · ${nM} photos et vidéos<br><span class="mut">générée le ${esc((D.genere || "").replace("T", " à "))}</span></dd></dl>
+    <p style="display:flex;gap:10px;flex-wrap:wrap;margin-top:22px">
+      ${S.proprio ? `<a class="btn" href="#/admin">Gérer les accès</a>` : ""}
+      <button class="btn sec" id="recharger">Recharger la galerie</button>
+      ${S.proprio ? "" : `<button class="btn sec" id="quitter">Quitter cette galerie</button>`}
+      <button class="btn sec" id="deco">Se déconnecter</button></p></div>`;
   main.querySelector(".back").onclick = retour;
-  $("#recharger").onclick = async () => { localStorage.removeItem("galerie.baseId"); toast("Rechargement…"); await demarrer(true); location.hash = "#/"; };
-  $("#deco").onclick = () => { localStorage.removeItem("galerie.baseId"); Auth.deconnexion(); };
+  $("#recharger").onclick = async () => { localStorage.removeItem("galerie.source"); toast("Rechargement…"); await demarrer(true); location.hash = "#/"; };
+  $("#deco").onclick = () => { localStorage.removeItem("galerie.source"); Auth.deconnexion(); };
+  const q = $("#quitter"); if (q) q.onclick = () => { if (confirm("Ne plus afficher cette galerie sur cet appareil ?")) { localStorage.removeItem("galerie.invitation"); location.hash = "#/"; location.reload(); } };
+}
+
+/* ---------------- Administration des accès (propriétaire) ---------------- */
+const gA = (path, opts = {}) => graph(path, { ...opts, scopes: CFG.scopesAdmin });
+const json = (method, body) => ({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+async function lireAcces() {
+  const nom = CFG.cheminAcces.split("/").pop(), dossier = CFG.cheminAcces.split("/").slice(0, -1).join("/");
+  const r = await gA(`/me/drive/root:/${encChemin(CFG.cheminAcces)}`);
+  if (r.status === 404) return { invites: [] };
+  if (!r.ok) throw new Error("Lecture de " + CFG.cheminAcces + " impossible (" + r.status + ")");
+  const it = await r.json();
+  const t = await fetch(it["@microsoft.graph.downloadUrl"]);
+  return t.ok ? t.json() : { invites: [] };
+}
+async function ecrireAcces(data) {
+  const r = await gA(`/me/drive/root:/${encChemin(CFG.cheminAcces)}:/content`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data, null, 1) });
+  if (!r.ok) throw new Error("Écriture de " + CFG.cheminAcces + " impossible (" + r.status + ")");
+}
+function lienInvitation(de) {
+  const b = btoa(unescape(encodeURIComponent(JSON.stringify({ d: S.d, g: S.g, i: S.i, de })))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return (CFG.urlPublique || new URL("./", location.href).href) + "#/invitation/" + b;
+}
+async function partager(email, message) {
+  for (const id of [S.g, S.i]) {
+    const r = await gA(`/drives/${S.d}/items/${id}/invite`, json("POST", { recipients: [{ email }], message, requireSignIn: true, sendInvitation: true, roles: ["read"] }));
+    if (!r.ok) { const t = await r.text(); throw new Error("Partage OneDrive refusé (" + r.status + ") : " + t.slice(0, 300)); }
+  }
+}
+async function retirerPartage(email) {
+  let n = 0; const e = email.toLowerCase();
+  for (const id of [S.g, S.i]) {
+    const r = await gA(`/drives/${S.d}/items/${id}/permissions`); if (!r.ok) continue;
+    for (const p of (await r.json()).value || []) {
+      if (p.inheritedFrom || (p.roles || []).includes("owner")) continue;
+      if (JSON.stringify(p).toLowerCase().includes(e)) { const d = await gA(`/drives/${S.d}/items/${id}/permissions/${p.id}`, { method: "DELETE" }); if (d.ok || d.status === 204) n++; }
+    }
+  }
+  return n;
+}
+async function vueAdmin() {
+  const main = $("#main"); $("#filters").hidden = true; $("#years").hidden = true;
+  if (!S.proprio) { main.innerHTML = `<p class="center mut">Réservé au propriétaire de la galerie.</p>`; return; }
+  main.innerHTML = `<div class="set"><div class="ehead"><button class="back">← Retour</button><h1>Accès à la galerie</h1></div><p class="center mut">Chargement…</p></div>`;
+  main.querySelector(".back").onclick = retour;
+  const moi = await Auth.compte();
+  let acces;
+  try { acces = await lireAcces(); } catch (e) { main.querySelector(".set p").textContent = e.message; return; }
+  const box = main.querySelector(".set");
+  const dessiner = () => {
+    box.innerHTML = `<div class="ehead"><button class="back">← Retour</button><h1>Accès à la galerie</h1></div>
+      <p class="mut">Chaque invité se connecte avec <b>son</b> compte Microsoft. Les dossiers sont partagés en lecture seule par OneDrive : c'est lui qui garantit les droits.</p>
+      <table class="acc"><thead><tr><th>Nom</th><th>Compte Microsoft</th><th>Droits</th><th></th></tr></thead><tbody>
+      ${acces.invites.length ? acces.invites.map((x, k) => `<tr><td>${esc(x.nom)}</td><td>${esc(x.email)}</td><td>${x.droits && x.droits.tout ? "Tout voir" : esc((x.droits.etiquettes || []).join(", "))}</td>
+        <td style="white-space:nowrap"><button class="btn sec petit" data-lien="${k}">Lien</button> <button class="btn sec petit" data-ret="${k}">Retirer</button></td></tr>`).join("")
+        : `<tr><td colspan="4" class="mut">Aucun invité pour l'instant.</td></tr>`}</tbody></table>
+      <h2 style="margin-top:26px">Inviter quelqu'un</h2>
+      <div class="form"><label>Nom<input id="anom" placeholder="Prénom"></label>
+        <label>Adresse du compte Microsoft<input id="amail" type="email" placeholder="prenom@outlook.fr"></label>
+        <label>Droits<select id="adroits"><option value="tout">Tout voir</option><option disabled>Par étiquettes (bientôt)</option></select></label>
+        <label>Message (facultatif, joint à l'e-mail de OneDrive)<input id="amsg" placeholder="Voici nos photos !"></label>
+        <button class="btn" id="ainv">Inviter</button></div><div id="ares"></div>`;
+    box.querySelector(".back").onclick = retour;
+    box.querySelectorAll("[data-lien]").forEach(b => b.onclick = () => montrerLien(acces.invites[+b.dataset.lien]));
+    box.querySelectorAll("[data-ret]").forEach(b => b.onclick = async () => {
+      const x = acces.invites[+b.dataset.ret];
+      if (!confirm(`Retirer l'accès de ${x.nom} (${x.email}) ? Les partages OneDrive seront supprimés.`)) return;
+      b.disabled = true;
+      try { const n = await retirerPartage(x.email); acces.invites.splice(+b.dataset.ret, 1); await ecrireAcces(acces); dessiner(); toast(`Accès retiré (${n} partage${n > 1 ? "s" : ""} supprimé${n > 1 ? "s" : ""})`); }
+      catch (e) { b.disabled = false; toast(e.message, 6000); }
+    });
+    $("#ainv").onclick = async () => {
+      const nom = $("#anom").value.trim(), email = $("#amail").value.trim().toLowerCase(), msg = $("#amsg").value.trim();
+      if (!nom || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return toast("Indique un nom et une adresse e-mail valide");
+      if (acces.invites.some(x => x.email === email)) return toast("Cette personne est déjà invitée");
+      const b = $("#ainv"); b.disabled = true; b.textContent = "Partage en cours…";
+      try {
+        await partager(email, msg || "Je te partage nos photos de famille.");
+        const x = { nom, email, droits: { tout: true }, depuis: new Date().toISOString().slice(0, 10) };
+        acces.invites.push(x); await ecrireAcces(acces); dessiner(); montrerLien(x);
+      } catch (e) { b.disabled = false; b.textContent = "Inviter"; toast(e.message, 8000); }
+    };
+  };
+  const montrerLien = x => {
+    const l = lienInvitation(moi && moi.name ? moi.name.split(" ")[0] : "");
+    const corps = `Bonjour ${x.nom},\n\nVoici le lien vers nos photos : ${l}\n\nConnecte-toi avec ton compte Microsoft (${x.email}). La première fois, Microsoft te demandera d'autoriser l'application « Galerie photos » à lire les fichiers partagés avec toi.`;
+    $("#ares").innerHTML = `<div class="lien"><b>Lien personnel pour ${esc(x.nom)}</b><p class="mut">OneDrive lui a envoyé un e-mail de partage. Envoie-lui aussi ce lien : c'est lui qui ouvre la galerie.</p>
+      <input readonly value="${esc(l)}"><p style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn sec" id="cop">Copier le lien</button>
+      <a class="btn sec" href="mailto:${encodeURIComponent(x.email)}?subject=${encodeURIComponent("Nos photos")}&body=${encodeURIComponent(corps)}">Envoyer par e-mail</a></p></div>`;
+    $("#cop").onclick = async () => { try { await navigator.clipboard.writeText(l); toast("Lien copié"); } catch (e) { $("#ares input").select(); } };
+    $("#ares").scrollIntoView({ behavior: "smooth" });
+  };
+  dessiner();
 }
 
 /* ---------------- Visionneuse ---------------- */
@@ -466,6 +586,7 @@ function route() {
   if (h === "#/jour") return vueJour();
   if (h === "#/carte") return vueCarte();
   if (h === "#/reglages") return vueReglages();
+  if (h === "#/admin") return vueAdmin();
   return vueAccueil();
 }
 addEventListener("hashchange", () => { navInterne++; route(); });
@@ -482,8 +603,8 @@ async function demarrer(forcer) {
   const a = await Auth.compte();
   if (!a) return ecranConnexion();
   try {
-    etape("Recherche du dossier des photos");
-    BASE_ID = await trouverDossierPhotos();
+    etape("Recherche de la galerie");
+    S = await trouverSource();
     const g = await chargerGalerie(forcer);
     etape("Préparation de " + g.evenements.length + " événements");
     await sleep(0);
@@ -493,7 +614,7 @@ async function demarrer(forcer) {
   } catch (e) {
     console.error(e);
     $("#main").innerHTML = `<div class="login"><h1>Oups</h1><p style="white-space:pre-wrap;text-align:left;font-size:14px">${esc(e.message || e)}</p><p><button class="btn" onclick="location.reload()">Réessayer</button> <button class="btn sec" id="deco2">Changer de compte</button></p></div>`;
-    $("#deco2").onclick = () => Auth.deconnexion();
+    $("#deco2").onclick = () => { localStorage.removeItem("galerie.source"); Auth.deconnexion(); };
   }
 }
 if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js");
